@@ -1,0 +1,205 @@
+name: Restricted project checks
+on:
+  push:
+    branches: [exp-spark-threads]
+permissions:
+  contents: read
+concurrency:
+  group: r1-spark-threads
+  cancel-in-progress: true
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          ref: b12d451fdfbfcd471b0eb69b6873ef8f3ecdf370
+          persist-credentials: false
+      - name: Verify checked-out source
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "b12d451fdfbfcd471b0eb69b6873ef8f3ecdf370"
+      - uses: astral-sh/setup-uv@6dfebec6ddbcd197e02256fbdf54deb334fb7f06
+        with:
+          version: "0.11.23"
+          enable-cache: true
+      - uses: arduino/setup-task@b91d5d2c96a56797b48ac1e0e89220bf64044611
+        with:
+          version: 3.x
+      - shell: bash
+        run: task test
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          ref: b12d451fdfbfcd471b0eb69b6873ef8f3ecdf370
+          persist-credentials: false
+      - name: Verify checked-out source
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "b12d451fdfbfcd471b0eb69b6873ef8f3ecdf370"
+      - uses: astral-sh/setup-uv@6dfebec6ddbcd197e02256fbdf54deb334fb7f06
+        with:
+          version: "0.11.23"
+          enable-cache: true
+      - uses: arduino/setup-task@b91d5d2c96a56797b48ac1e0e89220bf64044611
+        with:
+          version: 3.x
+      - shell: bash
+        run: task pre-commit && task lint && git diff --exit-code && task security
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          ref: b12d451fdfbfcd471b0eb69b6873ef8f3ecdf370
+          persist-credentials: false
+      - name: Verify checked-out source
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "b12d451fdfbfcd471b0eb69b6873ef8f3ecdf370"
+      - uses: astral-sh/setup-uv@6dfebec6ddbcd197e02256fbdf54deb334fb7f06
+        with:
+          version: "0.11.23"
+          enable-cache: true
+      - uses: arduino/setup-task@b91d5d2c96a56797b48ac1e0e89220bf64044611
+        with:
+          version: 3.x
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: skills/cli/go.mod
+          cache-dependency-path: skills/cli/go.sum
+          cache: true
+      - name: Exercise MCP and CLI against local Spark API
+        shell: bash
+        run: |
+          task cli:build && task start-mcp-bg CONFIG=tests/config-e2e.yaml && uv run python - <<'PY'
+          """Run only on an isolated CI runner with the project's MCP server and CLI."""
+          import asyncio
+          import json
+          import subprocess
+          import threading
+          from http.server import BaseHTTPRequestHandler, HTTPServer
+          from pathlib import Path
+          from runpy import run_path
+          
+          threads = [
+              dict(threadId=1, threadName="idle", threadState="TIMED_WAITING", lockName="queue"),
+              dict(threadId=2, threadName="blocked", threadState="BLOCKED"),
+              dict(threadId=3, threadName="waiting", threadState="WAITING", blockedByThreadId=1),
+              dict(threadId=4, threadName="mixed", threadState="blocked"),
+              dict(threadId=5, threadName="running", threadState="RUNNABLE"),
+          ]
+          for item in threads:
+              item["stackTrace"] = []
+          
+          class Spark(BaseHTTPRequestHandler):
+              def do_GET(self):
+                  if not self.path.endswith("/applications/app/executors/driver/threads"):
+                      self.send_error(404)
+                      return
+                  self.send_response(200)
+                  self.send_header("Content-Type", "application/json")
+                  self.end_headers()
+                  self.wfile.write(json.dumps(threads).encode())
+          
+          def check(items):
+              assert sorted(t.get("threadId", t.get("thread_id")) for t in items) == [2, 3, 4], items
+          
+          async def check_mcp():
+              client = run_path("tests/e2e.py")["McpClient"]
+              async with client() as mcp:
+                  result = await mcp.call_tool("get_executor_thread_dump",
+                      dict(app_id="app", executor_id="driver", blocked_only=True))
+                  assert not result.is_error, result
+                  items = [json.loads(c.text) for c in result.content]
+                  check(items[0] if isinstance(items[0], list) else items)
+          
+          def cli(*args):
+              return subprocess.check_output(["skills/cli/bin/shs", "-c", "skills/cli/e2e/config.yaml", *args], text=True)
+          
+          with HTTPServer(("127.0.0.1", 18080), Spark) as server:
+              threading.Thread(target=server.serve_forever, daemon=True).start()
+              check(json.loads(cli("threaddump", "-a", "app", "driver", "--blocked-only", "-o", "json")))
+              asyncio.run(check_mcp())
+              for text in (cli("threaddump", "--help"), cli("prime"), Path("skills/cli/README.md").read_text()):
+                  assert "threads blocked on a lock or another thread" in " ".join(text.split())
+              print("MCP, CLI, mixed-case states, owned locks, idle exclusion and help passed")
+          PY
+  server-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          ref: b12d451fdfbfcd471b0eb69b6873ef8f3ecdf370
+          persist-credentials: false
+      - name: Verify checked-out source
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "b12d451fdfbfcd471b0eb69b6873ef8f3ecdf370"
+      - uses: astral-sh/setup-uv@6dfebec6ddbcd197e02256fbdf54deb334fb7f06
+        with:
+          version: "0.11.23"
+          enable-cache: true
+      - uses: arduino/setup-task@b91d5d2c96a56797b48ac1e0e89220bf64044611
+        with:
+          version: 3.x
+      - shell: bash
+        run: task test-e2e
+  cli:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          ref: b12d451fdfbfcd471b0eb69b6873ef8f3ecdf370
+          persist-credentials: false
+      - name: Verify checked-out source
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "b12d451fdfbfcd471b0eb69b6873ef8f3ecdf370"
+      - uses: astral-sh/setup-uv@6dfebec6ddbcd197e02256fbdf54deb334fb7f06
+        with:
+          version: "0.11.23"
+          enable-cache: true
+      - uses: arduino/setup-task@b91d5d2c96a56797b48ac1e0e89220bf64044611
+        with:
+          version: 3.x
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: skills/cli/go.mod
+          cache-dependency-path: skills/cli/go.sum
+          cache: true
+      - shell: bash
+        run: task cli:lint cli:test && cd skills/cli && go build -tags aws ./...
+  cli-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          ref: b12d451fdfbfcd471b0eb69b6873ef8f3ecdf370
+          persist-credentials: false
+      - name: Verify checked-out source
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "b12d451fdfbfcd471b0eb69b6873ef8f3ecdf370"
+      - uses: astral-sh/setup-uv@6dfebec6ddbcd197e02256fbdf54deb334fb7f06
+        with:
+          version: "0.11.23"
+          enable-cache: true
+      - uses: arduino/setup-task@b91d5d2c96a56797b48ac1e0e89220bf64044611
+        with:
+          version: 3.x
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: skills/cli/go.mod
+          cache-dependency-path: skills/cli/go.sum
+          cache: true
+      - shell: bash
+        run: task cli:test-e2e
